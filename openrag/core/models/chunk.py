@@ -16,11 +16,18 @@ def chunk_generation(row: dict[str, Any]) -> datetime | None:
 
     Older files may have a backfilled catalog time or a copied source time.
     """
-    dynamic = row.get("$meta")
-    dynamic = dynamic if isinstance(dynamic, dict) else {}
-    if not row.get(INDEXING_TASK_ID_METADATA_KEY, dynamic.get(INDEXING_TASK_ID_METADATA_KEY)):
+    if not _chunk_field(row, INDEXING_TASK_ID_METADATA_KEY):
         return None
-    return parse_indexed_at(row.get("indexed_at", dynamic.get("indexed_at")))
+    return chunk_indexed_at(row)
+
+
+def chunk_indexed_at(row: dict[str, Any]) -> datetime | None:
+    return parse_indexed_at(_chunk_field(row, "indexed_at"))
+
+
+def _chunk_field(row: dict[str, Any], key: str) -> Any:
+    dynamic = row.get("$meta")
+    return row.get(key, dynamic.get(key) if isinstance(dynamic, dict) else None)
 
 
 def parse_indexed_at(value: Any) -> datetime | None:

@@ -4443,17 +4443,32 @@ async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_writt
 
 
 @pytest.mark.asyncio
-async def test_copy_excludes_stale_task_chunks_before_reembedding() -> None:
+@pytest.mark.parametrize("with_current_marker", [True, False])
+async def test_copy_filters_stale_chunks_before_reembedding(with_current_marker: bool) -> None:
     row = {"file_id": "file-1", "partition": "a", "indexed_at": "1999-01-01T00:00:00Z", "vector_e5": [0.1, 0.2]}
     rows = [
         {**row, "_id": 1, "text": "legacy"},
         {**row, "_id": 2, "text": "stale", "_openrag_indexing_task_id": "old"},
-        {**row, "_id": 3, "text": "live", "_openrag_indexing_task_id": "new", "indexed_at": "2000-01-01T00:00:00Z"},
     ]
+    expected = ["legacy"]
+    if with_current_marker:
+        rows.extend(
+            [
+                {
+                    **row,
+                    "_id": 3,
+                    "text": "live",
+                    "_openrag_indexing_task_id": "new",
+                    "indexed_at": "2000-01-01T00:00:00Z",
+                },
+                {**row, "_id": 4, "text": "live unmarked", "indexed_at": "2000-01-01T00:00:00Z"},
+            ]
+        )
+        expected = ["live", "live unmarked"]
     embedder = _CopyEmbedder()
     store = await _copy(rows, embedder)
-    assert embedder.calls == [["legacy", "live"]]
-    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy", "live"]
+    assert embedder.calls == [expected]
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == expected
 
 
 @pytest.mark.asyncio
