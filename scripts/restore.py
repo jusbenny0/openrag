@@ -4,19 +4,21 @@
 import json
 import sys
 import time
+from datetime import datetime
 from typing import IO, Any
 
 from _bootstrap import ensure_openrag_source_path
 
 ensure_openrag_source_path()
 
+from core.models.chunk import chunk_generation, parse_indexed_at
 from core.utils.logging import get_logger
 from pymilvus import MilvusClient
 from services.persistence.schema import files as files_table
 from services.persistence.schema import partition_memberships
 from services.persistence.schema import partitions as partitions_table
 from services.persistence.schema import users as users_table
-from sqlalchemy import create_engine, select
+from sqlalchemy import bindparam, create_engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 
@@ -25,7 +27,9 @@ def _list_partitions(conn) -> list[dict]:
     return [{"partition": r.partition, "created_at": r.created_at.isoformat()} for r in rows]
 
 
-def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: dict, user_id: int) -> bool:
+def _add_file_to_partition(
+    conn, file_id: str, partition: str, file_metadata: dict, user_id: int, indexed_at: datetime | None = None
+) -> bool:
     existing = conn.execute(
         select(files_table.c.id).where(
             files_table.c.file_id == file_id,
@@ -54,6 +58,8 @@ def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: di
             created_by=user_id,
             relationship_id=file_metadata.get("relationship_id"),
             parent_id=file_metadata.get("parent_id"),
+            # Left out, the column defaults to the time of the restore.
+            **({"indexed_at": indexed_at} if indexed_at is not None else {}),
         )
     )
     conn.execute(
@@ -63,11 +69,58 @@ def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: di
     return True
 
 
+def restore_indexed_at_from_chunks(
+    conn,
+    chunk_versions: dict[tuple[str, str], set[datetime]],
+    logger: Any,
+    dry_run: bool = False,
+) -> None:
+    """
+    Sets ``files.indexed_at`` from the chunks, for files whose backup doesn't have it.
+
+    Search hides the chunks an indexing task marked unless they carry their
+    file's catalog time. When a file has several versions of them, the newest is
+    taken: a replace writes its chunks after those it replaces, so the older ones
+    are what a failed cleanup left. A replace interrupted before its catalog
+    commit leaves newer chunks instead, which the backup can't tell, so these
+    files are reported. Files without marked chunks keep the time of the restore,
+    and search serves them.
+
+    Parameters:
+        conn:            Connection to the relational database.
+        chunk_versions:  Dict mapping (partition, file ID) to the times of the file's marked chunks.
+        logger:          Logger for status and error reporting.
+        dry_run:         If True, no changes are made to the database.
+    """
+    rows = []
+    for (partition, file_id), versions in chunk_versions.items():
+        if not versions:
+            continue
+        if len(versions) > 1:
+            logger.warning(
+                f"File {file_id} of partition {partition} has chunks of {len(versions)} versions and the backup "
+                f"doesn't say which one is current: using the newest ({max(versions).isoformat()}). "
+                "Index the file again if its content is not the expected one."
+            )
+        rows.append({"in_partition": partition, "in_file_id": file_id, "indexed_at": max(versions)})
+
+    if rows and not dry_run:
+        conn.execute(
+            files_table.update().where(
+                files_table.c.partition_name == bindparam("in_partition"),
+                files_table.c.file_id == bindparam("in_file_id"),
+            ),
+            rows,
+        )
+        conn.commit()
+
+
 def read_rdb_section(
     fh: IO[str],
     conn,
     include_only: list[str] | None,
     added_documents: dict[str, set[str]],
+    chunk_versions: dict[tuple[str, str], set[datetime]],
     existing_partitions: dict[str, Any],
     logger: Any,
     user_id: int,
@@ -82,6 +135,7 @@ def read_rdb_section(
         pfm:                  Manager for handling partition operations.
         include_only:         List of partitions to include; if None, all are processed.
         added_documents:      Dict mapping added partitions to sets of added file IDs.
+        chunk_versions:       Dict given an empty entry for each added file that has no "indexed_at" in the backup.
         existing_partitions:  Dict of already existing partitions to avoid duplicates.
         logger:               Logger for status and error reporting.
         user_id:              User id to pass to PartitionFileManager
@@ -116,9 +170,11 @@ def read_rdb_section(
             logger.exception(f"Failed while parsing the following json:\n{line}\n" + str(e))
             raise
 
+        indexed_at = parse_indexed_at(doc.pop("indexed_at", None))
+
         if not dry_run:
             try:
-                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id)
+                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id, indexed_at)
             except Exception as e:
                 logger.exception(
                     f"{type(e)} in _add_file_to_partition({doc['file_id']}, {part['name']}, ...)\n" + str(e)
@@ -131,6 +187,8 @@ def read_rdb_section(
             if part["name"] not in added_documents:
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
+            if indexed_at is None:
+                chunk_versions[part["name"], doc["file_id"]] = set()
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -174,6 +232,7 @@ def read_vdb_section(
     fh: IO[str],
     collection_name: str,
     added_documents: dict[str, set[str]],
+    chunk_versions: dict[tuple[str, str], set[datetime]],
     client: MilvusClient,
     batch_size: int,
     logger: Any,
@@ -187,6 +246,7 @@ def read_vdb_section(
         fh:               Backup file handle (already open for reading).
         collection_name:  Target VDB collection name.
         added_documents:  Dict mapping partitions to sets of file IDs that were successfully added in RDB.
+        chunk_versions:   Dict mapping files to the times of their marked chunks, filled for the files it has.
         client:           Milvus client instance.
         batch_size:       Number of documents per batch insert.
         logger:           Logger for status and error reporting.
@@ -213,6 +273,11 @@ def read_vdb_section(
         if chunk["partition"] in added_documents and chunk["file_id"] in added_documents[chunk["partition"]]:
             chunk.pop("_id", None)
             batch.append(chunk)
+
+            versions = chunk_versions.get((chunk["partition"], chunk["file_id"]))
+            version = chunk_generation(chunk)
+            if versions is not None and version is not None:
+                versions.add(version)
 
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
@@ -332,6 +397,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
+            chunk_versions = {}
 
             for line in fh:
                 line = line.strip()
@@ -342,6 +408,7 @@ def main():
                         conn,
                         args.include_only,
                         added_documents,
+                        chunk_versions,
                         existing_partitions,
                         logger,
                         args.user_id,
@@ -354,12 +421,14 @@ def main():
                         fh,
                         vdb.collection_name,
                         added_documents,
+                        chunk_versions,
                         client,
                         args.batch_size,
                         logger,
                         args.verbose,
                         args.dry_run,
                     )
+                    restore_indexed_at_from_chunks(conn, chunk_versions, logger, args.dry_run)
     except Exception as e:
         logger.error("Error: " + str(e))
         raise

@@ -108,10 +108,12 @@ Each section begins with a single header line, followed by one or more non-empty
 
 There are two types of sections:
 
-* `rdb` – Multiple sections are possible (one section per partition). The first line of an `rdb` section specifies the partition. Each subsequent line represents a single document.
+* `rdb` – Multiple sections are possible (one section per partition). The first line of an `rdb` section specifies the partition. Each subsequent line represents a single document. Its `indexed_at` is the version of the document that search serves.
 * `vdb` – A single section covering all partitions. One line per chunk.
 
 All `rdb` sections must appear before the `vdb` section.
+
+Backups made before `indexed_at` was exported can still be restored: a document without it gets the time of its newest chunks, or the time of the restore if its chunks predate the version check in search (search then serves them all). If a document has chunks of several versions, the restore logs a warning, because the backup doesn't say which one was current.
 
 Example:
 
