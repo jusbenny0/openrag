@@ -69,9 +69,17 @@ def _add_file_to_partition(
     return True
 
 
+def _is_of_upload(chunk: dict[str, Any], upload: dict[str, Any]) -> bool:
+    """Whether the chunk names the same stored upload as the file's catalog line."""
+    # The key is unique to an upload, and so is the path, all that older releases
+    # wrote. Their chunks of CSV and Excel files have the file name instead.
+    key = "object_key" if chunk.get("object_key") and upload.get("object_key") else "source"
+    return bool(chunk.get(key)) and chunk.get(key) == upload.get(key)
+
+
 def restore_indexed_at_from_chunks(
     conn,
-    chunk_versions: dict[tuple[str, str], set[datetime]],
+    untimed_files: dict[tuple[str, str], tuple[dict[str, Any], dict[datetime | None, bool]]],
     logger: Any,
     dry_run: bool = False,
 ) -> None:
@@ -79,30 +87,33 @@ def restore_indexed_at_from_chunks(
     Sets ``files.indexed_at`` from the chunks, for files whose backup doesn't have it.
 
     Search hides the chunks an indexing task marked unless they carry their
-    file's catalog time. When a file has several versions of them, the newest is
-    taken: a replace writes its chunks after those it replaces, so the older ones
-    are what a failed cleanup left. A replace interrupted before its catalog
-    commit leaves newer chunks instead, which the backup can't tell, so these
-    files are reported. Files without marked chunks keep the time of the restore,
-    and search serves them.
+    file's catalog time. A file can have several versions of them: a failed
+    cleanup leaves older ones, a replace interrupted before its catalog commit
+    newer ones. The current version is the one of the upload the catalog names.
+    When no chunk names it, the newest is taken and the file is reported. Files
+    whose current chunks aren't marked keep the time of the restore, and search
+    serves them.
 
     Parameters:
-        conn:            Connection to the relational database.
-        chunk_versions:  Dict mapping (partition, file ID) to the times of the file's marked chunks.
-        logger:          Logger for status and error reporting.
-        dry_run:         If True, no changes are made to the database.
+        conn:           Connection to the relational database.
+        untimed_files:  Dict mapping (partition, file ID) to the file's upload and its chunk versions: the time
+                        of marked chunks, None for the others, and whether they are of that upload.
+        logger:         Logger for status and error reporting.
+        dry_run:        If True, no changes are made to the database.
     """
     rows = []
-    for (partition, file_id), versions in chunk_versions.items():
-        if not versions:
+    for (partition, file_id), (_, versions) in untimed_files.items():
+        current = [version for version, is_current in versions.items() if is_current]
+        marked = [version for version in current or versions if version is not None]
+        if not marked:
             continue
-        if len(versions) > 1:
+        if not current and len(versions) > 1:
             logger.warning(
-                f"File {file_id} of partition {partition} has chunks of {len(versions)} versions and the backup "
-                f"doesn't say which one is current: using the newest ({max(versions).isoformat()}). "
-                "Index the file again if its content is not the expected one."
+                f"File {file_id} of partition {partition} has chunks of {len(versions)} versions and none names the "
+                f"upload in the catalog: using the newest ({max(marked).isoformat()}). Check the file's content, and "
+                "index it again if it is not the expected one, before an orphan sweep: it can delete the older chunks."
             )
-        rows.append({"in_partition": partition, "in_file_id": file_id, "indexed_at": max(versions)})
+        rows.append({"in_partition": partition, "in_file_id": file_id, "indexed_at": max(marked)})
 
     if rows and not dry_run:
         conn.execute(
@@ -120,7 +131,7 @@ def read_rdb_section(
     conn,
     include_only: list[str] | None,
     added_documents: dict[str, set[str]],
-    chunk_versions: dict[tuple[str, str], set[datetime]],
+    untimed_files: dict[tuple[str, str], tuple[dict[str, Any], dict[datetime | None, bool]]],
     existing_partitions: dict[str, Any],
     logger: Any,
     user_id: int,
@@ -135,7 +146,7 @@ def read_rdb_section(
         pfm:                  Manager for handling partition operations.
         include_only:         List of partitions to include; if None, all are processed.
         added_documents:      Dict mapping added partitions to sets of added file IDs.
-        chunk_versions:       Dict given an empty entry for each added file that has no "indexed_at" in the backup.
+        untimed_files:        Dict given the upload of each added file that has no "indexed_at" in the backup.
         existing_partitions:  Dict of already existing partitions to avoid duplicates.
         logger:               Logger for status and error reporting.
         user_id:              User id to pass to PartitionFileManager
@@ -188,7 +199,8 @@ def read_rdb_section(
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
             if indexed_at is None:
-                chunk_versions[part["name"], doc["file_id"]] = set()
+                upload = {key: doc.get(key) for key in ("object_key", "source")}
+                untimed_files[part["name"], doc["file_id"]] = (upload, {})
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -232,7 +244,7 @@ def read_vdb_section(
     fh: IO[str],
     collection_name: str,
     added_documents: dict[str, set[str]],
-    chunk_versions: dict[tuple[str, str], set[datetime]],
+    untimed_files: dict[tuple[str, str], tuple[dict[str, Any], dict[datetime | None, bool]]],
     client: MilvusClient,
     batch_size: int,
     logger: Any,
@@ -246,7 +258,7 @@ def read_vdb_section(
         fh:               Backup file handle (already open for reading).
         collection_name:  Target VDB collection name.
         added_documents:  Dict mapping partitions to sets of file IDs that were successfully added in RDB.
-        chunk_versions:   Dict mapping files to the times of their marked chunks, filled for the files it has.
+        untimed_files:    Dict of the files without "indexed_at" in the backup, given the versions of their chunks.
         client:           Milvus client instance.
         batch_size:       Number of documents per batch insert.
         logger:           Logger for status and error reporting.
@@ -274,10 +286,11 @@ def read_vdb_section(
             chunk.pop("_id", None)
             batch.append(chunk)
 
-            versions = chunk_versions.get((chunk["partition"], chunk["file_id"]))
-            version = chunk_generation(chunk)
-            if versions is not None and version is not None:
-                versions.add(version)
+            untimed = untimed_files.get((chunk["partition"], chunk["file_id"]))
+            if untimed is not None:
+                upload, versions = untimed
+                version = chunk_generation(chunk)
+                versions[version] = versions.get(version, False) or _is_of_upload(chunk, upload)
 
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
@@ -397,7 +410,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
-            chunk_versions = {}
+            untimed_files = {}
 
             for line in fh:
                 line = line.strip()
@@ -408,7 +421,7 @@ def main():
                         conn,
                         args.include_only,
                         added_documents,
-                        chunk_versions,
+                        untimed_files,
                         existing_partitions,
                         logger,
                         args.user_id,
@@ -421,14 +434,14 @@ def main():
                         fh,
                         vdb.collection_name,
                         added_documents,
-                        chunk_versions,
+                        untimed_files,
                         client,
                         args.batch_size,
                         logger,
                         args.verbose,
                         args.dry_run,
                     )
-                    restore_indexed_at_from_chunks(conn, chunk_versions, logger, args.dry_run)
+                    restore_indexed_at_from_chunks(conn, untimed_files, logger, args.dry_run)
     except Exception as e:
         logger.error("Error: " + str(e))
         raise

@@ -113,7 +113,9 @@ There are two types of sections:
 
 All `rdb` sections must appear before the `vdb` section.
 
-Backups made before `indexed_at` was exported can still be restored: a document without it gets the time of its newest chunks, or the time of the restore if its chunks predate the version check in search (search then serves them all). If a document has chunks of several versions, the restore logs a warning, because the backup doesn't say which one was current.
+Backups made before `indexed_at` was exported can still be restored. A document without it gets the time of the chunks that name the same upload (`object_key`, or `source`) as its own line, or the time of the restore if those chunks predate the version check in search (search then serves them all).
+
+If no chunk names that upload, as for CSV and Excel files indexed before v2.3.8, the document gets the time of its newest chunks. If it has chunks of several versions, the restore logs a warning: the newest can come from a replace that was interrupted. Check these documents before running an orphan sweep, which treats the older chunks as replaced and can delete them.
 
 Example:
 

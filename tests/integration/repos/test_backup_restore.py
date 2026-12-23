@@ -32,8 +32,9 @@ def _load_script(name: str):
     return module
 
 
-def _chunk(text: str, indexed_at: datetime, task_id: str | None = None, file_id: str = "f") -> dict:
+def _chunk(text: str, indexed_at: datetime, task_id: str | None = None, file_id: str = "f", **metadata) -> dict:
     row = {"_id": 1, "partition": "p", "file_id": file_id, "text": text, "indexed_at": indexed_at.isoformat()}
+    row.update(metadata)
     return row if task_id is None else {**row, "_openrag_indexing_task_id": task_id}
 
 
@@ -148,14 +149,60 @@ async def test_the_catalog_time_is_exported_over_the_one_in_the_metadata(deploym
     assert await deployment.indexed_at() == NEW
 
 
-async def test_a_backup_without_the_catalog_time_takes_the_newest_marked_chunks(deployment):
+@pytest.mark.parametrize("current, served", [(OLD, "old"), (NEW, "new")])
+@pytest.mark.parametrize("key", ["object_key", "source"])
+async def test_a_backup_without_the_catalog_time_takes_the_version_of_the_catalog_upload(
+    deployment, key, current, served
+):
+    await deployment.add_file(current, file_metadata={key: f"uploads/{served}"})
+    deployment.chunks = [
+        _chunk("old", OLD, "task-1", **{key: "uploads/old"}),
+        _chunk("new", NEW, "task-2", **{key: "uploads/new"}),
+    ]
+    deployment.back_up()
+    deployment.drop_indexed_at_from_the_backup()
+
+    await deployment.restore()
+
+    assert await deployment.indexed_at() == current
+    assert await deployment.search() == [served]
+
+
+async def test_a_backup_without_the_catalog_time_compares_object_keys_before_sources(deployment):
+    # Chunks of a CSV or Excel file have its name as their source.
+    await deployment.add_file(OLD, file_metadata={"object_key": "uploads/old", "source": "/data/old"})
+    deployment.chunks = [
+        _chunk("old", OLD, "task-1", object_key="uploads/old", source="t.csv"),
+        _chunk("new", NEW, "task-2", object_key="uploads/new", source="t.csv"),
+    ]
+    deployment.back_up()
+    deployment.drop_indexed_at_from_the_backup()
+
+    await deployment.restore()
+
+    assert await deployment.search() == ["old"]
+
+
+async def test_a_backup_without_the_catalog_time_leaves_an_interrupted_replace_of_unmarked_chunks_hidden(deployment):
+    await deployment.add_file(OLD, file_metadata={"source": "/data/old"})
+    deployment.chunks = [_chunk("old", OLD, source="/data/old"), _chunk("new", NEW, "task-2", source="/data/new")]
+    deployment.back_up()
+    deployment.drop_indexed_at_from_the_backup()
+
+    await deployment.restore()
+
+    assert await deployment.search() == ["old"]
+
+
+async def test_a_backup_without_the_catalog_time_or_upload_takes_the_newest_marked_chunks(deployment, capsys):
+    # CSV and Excel chunks written before the object key: their source is the file's name.
     unmarked = NEW + timedelta(days=1)
-    await deployment.add_file(NEW)
+    await deployment.add_file(NEW, file_metadata={"source": "/data/new"})
     await deployment.add_file(OLD, file_id="g")
     deployment.chunks = [
-        _chunk("new", NEW, "task-2"),
-        _chunk("old", OLD, "task-1"),
-        _chunk("unmarked", unmarked),
+        _chunk("new", NEW, "task-2", source="t.csv"),
+        _chunk("old", OLD, "task-1", source="t.csv"),
+        _chunk("unmarked", unmarked, source="t.csv"),
         _chunk("other file", OLD, "task-3", file_id="g"),
     ]
     deployment.back_up()
@@ -165,6 +212,8 @@ async def test_a_backup_without_the_catalog_time_takes_the_newest_marked_chunks(
 
     assert await deployment.indexed_at() == NEW
     assert await deployment.indexed_at("g") == OLD
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "none names the upload" in line]
+    assert len(warnings) == 1 and "File f of partition p" in warnings[0]
     assert await deployment.search() == ["new", "unmarked", "other file"]
 
 
